@@ -26,3 +26,5 @@ internal actual fun supportsSleepWriting(): Boolean {
     val version = NSProcessInfo.processInfo.operatingSystemVersion.useContents { majorVersion }
     return version >= 16
 }
+
+internal actual fun energyRecordIncludesRestingCalories(): Boolean = false

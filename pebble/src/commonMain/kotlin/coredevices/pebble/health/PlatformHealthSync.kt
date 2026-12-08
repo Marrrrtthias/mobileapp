@@ -4,6 +4,8 @@ import co.touchlab.kermit.Logger
 import com.viktormykhailiv.kmp.health.HealthDataType
 import com.viktormykhailiv.kmp.health.HealthManager
 import com.viktormykhailiv.kmp.health.HealthRecord
+import com.viktormykhailiv.kmp.health.records.ActiveEnergyBurnedRecord
+import com.viktormykhailiv.kmp.health.records.DistanceRecord
 import com.viktormykhailiv.kmp.health.records.ExerciseSessionRecord
 import com.viktormykhailiv.kmp.health.records.ExerciseType
 import com.viktormykhailiv.kmp.health.records.HeartRateRecord
@@ -13,6 +15,8 @@ import com.viktormykhailiv.kmp.health.records.StepsRecord
 import com.viktormykhailiv.kmp.health.records.metadata.Device
 import com.viktormykhailiv.kmp.health.records.metadata.DeviceType
 import com.viktormykhailiv.kmp.health.records.metadata.Metadata
+import com.viktormykhailiv.kmp.health.units.kilocalories
+import com.viktormykhailiv.kmp.health.units.meters
 import coredevices.util.AppResumed
 import io.rebble.libpebblecommon.connection.HealthDataApi
 import io.rebble.libpebblecommon.connection.LibPebble
@@ -30,6 +34,9 @@ import kotlin.time.Instant
 internal expect fun exerciseWriteTypes(): List<HealthDataType>
 
 internal expect fun supportsSleepWriting(): Boolean
+
+// HealthKit stores ActiveEnergyBurnedRecord as active energy; Health Connect as total calories burned.
+internal expect fun energyRecordIncludesRestingCalories(): Boolean
 
 class PlatformHealthSync(
     private val libPebble: LibPebble,
@@ -65,6 +72,8 @@ class PlatformHealthSync(
             HealthDataType.Steps,
             HealthDataType.HeartRate,
             HealthDataType.Sleep,
+            HealthDataType.Distance,
+            HealthDataType.ActiveEnergyBurned,
         ) + exerciseWriteTypes()
 
         private const val STEPS_SYNC_CHUNK_SIZE = 1000
@@ -120,7 +129,7 @@ class PlatformHealthSync(
                 tracker.setEnabled(false)
                 return
             }
-            syncStepsAndHeartRate()
+            syncMinuteData()
             syncOverlays()
             logger.d { "Health platform sync completed" }
         } catch (e: Exception) {
@@ -130,7 +139,7 @@ class PlatformHealthSync(
         }
     }
 
-    private suspend fun syncStepsAndHeartRate() {
+    private suspend fun syncMinuteData() {
         val lastTimestamp = tracker.lastSyncedStepsTimestamp
         val latestTimestamp = healthDataApi.getLatestTimestamp() ?: return
         if (latestTimestamp <= lastTimestamp) return
@@ -143,42 +152,24 @@ class PlatformHealthSync(
             val healthRecords = mutableListOf<HealthRecord>()
 
             for (entity in chunk) {
-                val startTime = Instant.fromEpochSeconds(entity.timestamp)
-                val endTime = startTime + 1.minutes
-
-                // Steps
-                if (entity.steps > 0) {
-                    healthRecords += StepsRecord(
-                        startTime = startTime,
-                        endTime = endTime,
-                        count = entity.steps,
-                        metadata = createMetadata(entity.timestamp, "steps"),
-                    )
-                }
-
-                // Heart rate
-                if (entity.heartRate in 1..300) {
-                    healthRecords += HeartRateRecord(
-                        startTime = startTime,
-                        endTime = endTime,
-                        samples = listOf(
-                            HeartRateRecord.Sample(
-                                time = startTime,
-                                beatsPerMinute = entity.heartRate,
-                            )
-                        ),
-                        metadata = createMetadata(entity.timestamp, "hr"),
-                    )
-                }
+                healthRecords += minuteHealthRecords(
+                    timestamp = entity.timestamp,
+                    steps = entity.steps,
+                    heartRate = entity.heartRate,
+                    distanceCm = entity.distanceCm,
+                    activeGramCalories = entity.activeGramCalories,
+                    restingGramCalories = entity.restingGramCalories,
+                    includeRestingCalories = energyRecordIncludesRestingCalories(),
+                )
             }
 
             if (healthRecords.isNotEmpty()) {
                 val result = healthManager.writeData(healthRecords)
                 if (result.isFailure) {
-                    logger.e { "Failed to write step/HR records: ${result.exceptionOrNull()}" }
+                    logger.e { "Failed to write per-minute records: ${result.exceptionOrNull()}" }
                     return
                 }
-                logger.d { "Synced ${healthRecords.size} step/HR records" }
+                logger.d { "Synced ${healthRecords.size} per-minute records" }
             }
             tracker.lastSyncedStepsTimestamp = chunk.last().timestamp
         }
@@ -324,13 +315,71 @@ class PlatformHealthSync(
             metadata = createMetadata(overlays.first().startTime, "sleep"),
         )
     }
+}
 
-    private fun createMetadata(timestamp: Long, prefix: String): Metadata {
-        return Metadata.autoRecorded(
-            id = "pebble-$prefix-$timestamp",
-            device = Device(type = DeviceType.Watch),
+private fun createMetadata(timestamp: Long, prefix: String): Metadata {
+    return Metadata.autoRecorded(
+        id = "pebble-$prefix-$timestamp",
+        device = Device(type = DeviceType.Watch),
+    )
+}
+
+internal fun minuteHealthRecords(
+    timestamp: Long,
+    steps: Int,
+    heartRate: Int,
+    distanceCm: Int,
+    activeGramCalories: Int,
+    restingGramCalories: Int,
+    includeRestingCalories: Boolean,
+): List<HealthRecord> {
+    val startTime = Instant.fromEpochSeconds(timestamp)
+    val endTime = startTime + 1.minutes
+    val records = mutableListOf<HealthRecord>()
+
+    if (steps > 0) {
+        records += StepsRecord(
+            startTime = startTime,
+            endTime = endTime,
+            count = steps,
+            metadata = createMetadata(timestamp, "steps"),
         )
     }
+
+    if (heartRate in 1..300) {
+        records += HeartRateRecord(
+            startTime = startTime,
+            endTime = endTime,
+            samples = listOf(
+                HeartRateRecord.Sample(
+                    time = startTime,
+                    beatsPerMinute = heartRate,
+                )
+            ),
+            metadata = createMetadata(timestamp, "hr"),
+        )
+    }
+
+    if (distanceCm > 0) {
+        records += DistanceRecord(
+            startTime = startTime,
+            endTime = endTime,
+            distance = (distanceCm / 100.0).meters,
+            metadata = createMetadata(timestamp, "distance"),
+        )
+    }
+
+    val energyGramCalories = activeGramCalories + if (includeRestingCalories) restingGramCalories else 0
+    if (energyGramCalories > 0) {
+        records += ActiveEnergyBurnedRecord(
+            startTime = startTime,
+            endTime = endTime,
+            energy = (energyGramCalories / 1000.0).kilocalories,
+            metadata = createMetadata(timestamp, "energy"),
+        )
+    }
+
+    return records
 }
 
 internal data class SleepStageInterval(val startSec: Long, val endSec: Long, val isDeep: Boolean)

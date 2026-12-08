@@ -1,9 +1,16 @@
 package coredevices.pebble.health
 
+import com.viktormykhailiv.kmp.health.IntervalRecord
+import com.viktormykhailiv.kmp.health.records.ActiveEnergyBurnedRecord
+import com.viktormykhailiv.kmp.health.records.DistanceRecord
+import com.viktormykhailiv.kmp.health.records.HeartRateRecord
+import com.viktormykhailiv.kmp.health.records.StepsRecord
 import io.rebble.libpebblecommon.database.entity.OverlayDataEntity
 import io.rebble.libpebblecommon.health.OverlayType
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class PlatformHealthSyncTest {
 
@@ -95,7 +102,78 @@ class PlatformHealthSyncTest {
             intervals,
         )
     }
+
+    @Test
+    fun minuteRecords_convertsDistanceToMetersAndCaloriesToKcal() {
+        val records = minuteRecords(distanceCm = 7550, activeGramCalories = 4200, restingGramCalories = 1100)
+        assertEquals(75.5, records.filterIsInstance<DistanceRecord>().single().distance.inMeters)
+        assertEquals(4.2, records.filterIsInstance<ActiveEnergyBurnedRecord>().single().energy.inKilocalories)
+    }
+
+    @Test
+    fun minuteRecords_includesRestingCaloriesWhenPlatformStoresTotal() {
+        val records = minuteRecords(
+            activeGramCalories = 4200,
+            restingGramCalories = 1100,
+            includeRestingCalories = true,
+        )
+        assertEquals(5.3, records.filterIsInstance<ActiveEnergyBurnedRecord>().single().energy.inKilocalories)
+    }
+
+    @Test
+    fun minuteRecords_restingOnlyMinute_writesEnergyOnlyWhenPlatformStoresTotal() {
+        assertTrue(minuteRecords(restingGramCalories = 1100).isEmpty())
+        assertEquals(
+            1,
+            minuteRecords(restingGramCalories = 1100, includeRestingCalories = true)
+                .filterIsInstance<ActiveEnergyBurnedRecord>().size,
+        )
+    }
+
+    @Test
+    fun minuteRecords_allZero_writesNothing() {
+        assertTrue(minuteRecords().isEmpty())
+    }
+
+    @Test
+    fun minuteRecords_allValuesPresent_writesOneRecordOfEachTypeForThatMinute() {
+        val records = minuteRecords(
+            steps = 80,
+            heartRate = 95,
+            distanceCm = 6000,
+            activeGramCalories = 3000,
+        )
+        assertEquals(
+            setOf(StepsRecord::class, HeartRateRecord::class, DistanceRecord::class, ActiveEnergyBurnedRecord::class),
+            records.map { it::class }.toSet(),
+        )
+        assertEquals(4, records.size)
+        records.filterIsInstance<IntervalRecord>().forEach {
+            assertEquals(Instant.fromEpochSeconds(MINUTE), it.startTime)
+            assertEquals(Instant.fromEpochSeconds(MINUTE + 60), it.endTime)
+        }
+    }
 }
+
+private const val MINUTE = 1_700_000_000L
+
+private fun minuteRecords(
+    steps: Int = 0,
+    heartRate: Int = 0,
+    distanceCm: Int = 0,
+    activeGramCalories: Int = 0,
+    restingGramCalories: Int = 0,
+    includeRestingCalories: Boolean = false,
+) = minuteHealthRecords(
+    timestamp = MINUTE,
+    steps = steps,
+    heartRate = heartRate,
+    distanceCm = distanceCm,
+    activeGramCalories = activeGramCalories,
+    restingGramCalories = restingGramCalories,
+    includeRestingCalories = includeRestingCalories,
+)
+
 
 private fun overlay(start: Long, duration: Long, type: OverlayType) = OverlayDataEntity(
     startTime = start,
